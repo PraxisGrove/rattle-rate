@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-rate`: Pure-Rattle Rate Limiting & Traffic Shaping Suite.
+//!
+//! Provides deterministic, integer-millisecond implementations of:
+//! - **Token Bucket** with burst capacity and smooth refill
+//! - **GCRA (Generic Cell Rate Algorithm)** virtual-scheduling rate limiter
+//! - **Sliding Window Counter** (sub-window weighted approximation)
+//! - **AIMD Adaptive Concurrency Limiter** (TCP Vegas / congestion-avoidance style)
+//! - **Deficit Round-Robin (DRR)** weighted fair queue scheduler
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::VecDeque;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateDecision {
+    pub allowed: bool,
+    pub remaining: u64,
+    pub retry_after_ms: u64,
+}
+
+/// Smooth integer Token Bucket rate limiter (`tokens_per_sec`, `burst_capacity`).
+#[derive(Clone, Debug)]
+pub struct TokenBucket {
+    capacity: u64,
+    rate_per_sec: u64,
+    tokens_milli: u64, // stored scaled by 1000 for exact millisecond refill
+    last_refill_ms: u64,
+}
+
+impl TokenBucket {
+    pub fn new(rate_per_sec: u64, burst_capacity: u64, now_ms: u64) -> TokenBucket {
+        let cap = burst_capacity.max(1);
+        TokenBucket {
+            capacity: cap,
+            rate_per_sec: rate_per_sec.max(1),
+            tokens_milli: cap.saturating_mul(1_000),
+            last_refill_ms: now_ms,
+        }
+    }
+
+    pub fn allow(&mut self, cost: u64, now_ms: u64) -> RateDecision {
+        if now_ms > self.last_refill_ms {
+            let dt = now_ms - self.last_refill_ms;
+            let add = dt.saturating_mul(self.rate_per_sec);
+            let max_milli = self.capacity.saturating_mul(1_000);
+            self.tokens_milli = self.tokens_milli.saturating_add(add).min(max_milli);
+            self.last_refill_ms = now_ms;
+        }
+        let need = cost.saturating_mul(1_000);
+        if self.tokens_milli >= need {
+            self.tokens_milli -= need;
+            RateDecision {
+                allowed: true,
+                remaining: self.tokens_milli / 1_000,
+                retry_after_ms: 0,
+            }
+        } else {
+            let deficit = need - self.tokens_milli;
+            let wait_ms = deficit.div_ceil(self.rate_per_sec).max(1);
+            RateDecision {
+                allowed: false,
+                remaining: self.tokens_milli / 1_000,
+                retry_after_ms: wait_ms,
+            }
+        }
+    }
+}
+
+/// Single-key Generic Cell Rate Algorithm (`GCRA`) virtual-scheduling limiter.
+#[derive(Clone, Debug)]
+pub struct Gcra {
+    emission_interval_ms: u64,
+    delay_tolerance_ms: u64,
+    tat_ms: u64,
+}
+
+impl Gcra {
+    pub fn new(emission_interval_ms: u64, burst: u64) -> Gcra {
+        let ei = emission_interval_ms.max(1);
+        Gcra {
+            emission_interval_ms: ei,
+            delay_tolerance_ms: ei.saturating_mul(burst.saturating_sub(1)),
+            tat_ms: 0,
+        }
+    }
+
+    pub fn check(&mut self, cost: u64, now_ms: u64) -> RateDecision {
+        let inc = self.emission_interval_ms.saturating_mul(cost.max(1));
+        let base = if self.tat_ms > now_ms { self.tat_ms } else { now_ms };
+        let new_tat = base.saturating_add(inc);
+        let allow_at = new_tat.saturating_sub(self.delay_tolerance_ms + self.emission_interval_ms);
+        if now_ms >= allow_at {
+            self.tat_ms = new_tat;
+            let avail_ms = self.delay_tolerance_ms.saturating_sub(new_tat.saturating_sub(now_ms));
+            RateDecision {
+                allowed: true,
+                remaining: avail_ms / self.emission_interval_ms,
+                retry_after_ms: 0,
+            }
+        } else {
+            RateDecision {
+                allowed: false,
+                remaining: 0,
+                retry_after_ms: allow_at - now_ms,
+            }
+        }
+    }
+}
+
+/// Two-bucket weighted Sliding Window Counter limiter.
+#[derive(Clone, Debug)]
+pub struct SlidingWindowCounter {
+    window_ms: u64,
+    limit: u64,
+    cur_window_start: u64,
+    cur_count: u64,
+    prev_count: u64,
+}
+
+impl SlidingWindowCounter {
+    pub fn new(window_ms: u64, limit: u64, now_ms: u64) -> SlidingWindowCounter {
+        let w = window_ms.max(1);
+        SlidingWindowCounter {
+            window_ms: w,
+            limit,
+            cur_window_start: (now_ms / w) * w,
+            cur_count: 0,
+            prev_count: 0,
+        }
+    }
+
+    pub fn allow(&mut self, now_ms: u64) -> bool {
+        let bucket = (now_ms / self.window_ms) * self.window_ms;
+        if bucket > self.cur_window_start {
+            if bucket == self.cur_window_start + self.window_ms {
+                self.prev_count = self.cur_count;
+            } else {
+                self.prev_count = 0;
+            }
+            self.cur_count = 0;
+            self.cur_window_start = bucket;
+        }
+        let elapsed = now_ms.saturating_sub(self.cur_window_start);
+        let prev_weight = self.window_ms.saturating_sub(elapsed);
+        let est = self.cur_count + (self.prev_count * prev_weight) / self.window_ms;
+        if est < self.limit {
+            self.cur_count += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Adaptive AIMD concurrency limiter (increases by +1 on fast success, halves on timeout/rejection).
+#[derive(Clone, Debug)]
+pub struct AimdLimiter {
+    limit: usize,
+    min_limit: usize,
+    max_limit: usize,
+    inflight: usize,
+    target_rtt_ms: u64,
+}
+
+impl AimdLimiter {
+    pub fn new(initial: usize, min_limit: usize, max_limit: usize, target_rtt_ms: u64) -> AimdLimiter {
+        AimdLimiter {
+            limit: initial.clamp(min_limit.max(1), max_limit.max(1)),
+            min_limit: min_limit.max(1),
+            max_limit: max_limit.max(1),
+            inflight: 0,
+            target_rtt_ms,
+        }
+    }
+
+    pub fn current_limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn try_acquire(&mut self) -> bool {
+        if self.inflight < self.limit {
+            self.inflight += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn release(&mut self, rtt_ms: u64, overloaded: bool) {
+        self.inflight = self.inflight.saturating_sub(1);
+        if overloaded || rtt_ms > self.target_rtt_ms.saturating_mul(2) {
+            self.limit = (self.limit / 2).max(self.min_limit);
+        } else if rtt_ms <= self.target_rtt_ms {
+            self.limit = (self.limit + 1).min(self.max_limit);
+        }
+    }
+}
+
+/// Deficit Round-Robin (`DRR`) weighted fair queue scheduler.
+pub struct DeficitRoundRobin<T> {
+    queues: Vec<(u64, u64, VecDeque<(u64, T)>)>, // (quantum, deficit, items(size, payload))
+    cursor: usize,
+}
+
+impl<T> DeficitRoundRobin<T> {
+    pub fn new(quantums: &[u64]) -> DeficitRoundRobin<T> {
+        let queues = quantums
+            .iter()
+            .map(|&q| (q.max(1), 0u64, VecDeque::new()))
+            .collect();
+        DeficitRoundRobin { queues, cursor: 0 }
+    }
+
+    pub fn enqueue(&mut self, flow_idx: usize, cost: u64, item: T) -> bool {
+        if let Some(q) = self.queues.get_mut(flow_idx) {
+            q.2.push_back((cost.max(1), item));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn dequeue(&mut self) -> Option<(usize, T)> {
+        let n = self.queues.len();
+        if n == 0 || self.queues.iter().all(|q| q.2.is_empty()) {
+            return None;
+        }
+        loop {
+            let idx = self.cursor;
+            let (quantum, deficit, items) = &mut self.queues[idx];
+            if !items.is_empty() {
+                let head_cost = items.front().unwrap().0;
+                if *deficit < head_cost {
+                    *deficit = deficit.saturating_add(*quantum);
+                }
+                if *deficit >= head_cost {
+                    *deficit -= head_cost;
+                    let (_, val) = items.pop_front().unwrap();
+                    if items.is_empty() {
+                        *deficit = 0;
+                        self.cursor = (idx + 1) % n;
+                    }
+                    return Some((idx, val));
+                }
+            }
+            self.cursor = (idx + 1) % n;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_bucket_gcra_sliding_window_aimd_and_drr_fairness() {
+        let mut tb = TokenBucket::new(10, 5, 1_000);
+        assert!(tb.allow(5, 1_000).allowed);
+        let denied = tb.allow(1, 1_000);
+        assert!(!denied.allowed && denied.retry_after_ms == 100);
+        assert!(tb.allow(1, 1_100).allowed);
+
+        let mut gcra = Gcra::new(100, 3);
+        assert!(gcra.check(1, 1_000).allowed);
+        assert!(gcra.check(1, 1_000).allowed);
+        assert!(gcra.check(1, 1_000).allowed);
+        assert!(!gcra.check(1, 1_000).allowed);
+        assert!(gcra.check(1, 1_100).allowed);
+
+        let mut sw = SlidingWindowCounter::new(1_000, 2, 10_000);
+        assert!(sw.allow(10_100));
+        assert!(sw.allow(10_200));
+        assert!(!sw.allow(10_300));
+        assert!(sw.allow(11_600));
+
+        let mut aimd = AimdLimiter::new(4, 2, 16, 100);
+        assert!(aimd.try_acquire());
+        aimd.release(50, false);
+        assert_eq!(aimd.current_limit(), 5);
+        assert!(aimd.try_acquire());
+        aimd.release(500, true);
+        assert_eq!(aimd.current_limit(), 2);
+
+        let mut drr = DeficitRoundRobin::new(&[200, 100]);
+        for i in 0..4 {
+            drr.enqueue(0, 100, i);
+            drr.enqueue(1, 100, i);
+        }
+        let mut counts = [0usize; 2];
+        for _ in 0..6 {
+            let (flow, _) = drr.dequeue().unwrap();
+            counts[flow] += 1;
+        }
+        assert_eq!(counts, [4, 2]);
+    }
+}
